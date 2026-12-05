@@ -43,6 +43,7 @@
   let pageIntersectionObserver = null;
   let pageMutationObserver = null;
   let pageMutationTimer = null;
+  let autoTranslateTimer = null;
   const pageQueue = [];
   const activePageRequestIds = new Set();
   let activePageWorkers = 0;
@@ -765,10 +766,11 @@
     if (target === "en" && docLang.startsWith("en")) return;
     if (target === "ja" && docLang.startsWith("ja")) return;
 
-    // Sample top translatable blocks to ensure page has foreign text that needs translating
-    setTimeout(() => {
+    // Sample top translatable blocks with early stop to avoid double full-page layout scans
+    clearTimeout(autoTranslateTimer);
+    autoTranslateTimer = setTimeout(() => {
       if (!webSettings.webAutoTranslateEnabled) return;
-      const blocks = WebTranslateLib.collectTranslatableBlocks(document.body, webSettings.target);
+      const blocks = WebTranslateLib.collectTranslatableBlocks(document.body, webSettings.target, 2);
       if (blocks.length >= 2) {
         if (!pageTranslationActive) {
           startPageTranslation();
@@ -777,7 +779,7 @@
           observeTranslatableBlocks(document.body);
         }
       }
-    }, 800);
+    }, 250);
   }
 
   function togglePageTranslation() {
@@ -804,17 +806,33 @@
 
     pageIntersectionObserver = new IntersectionObserver((entries) => {
       if (!pageTranslationActive || session !== pageSessionVersion) return;
+      let added = false;
       for (const entry of entries) {
         if (!entry.isIntersecting) continue;
         pageIntersectionObserver?.unobserve(entry.target);
-        enqueueBlockForTranslation(entry.target, session);
+        if (enqueueBlockForTranslation(entry.target, session)) {
+          added = true;
+        }
+      }
+      if (added) {
+        updatePageStatusPill();
+        pumpPageQueue(session);
       }
     }, { rootMargin: "320px 0px" });
 
     observeTranslatableBlocks(document.body);
 
-    pageMutationObserver = new MutationObserver(() => {
+    pageMutationObserver = new MutationObserver((mutations) => {
       if (!pageTranslationActive || session !== pageSessionVersion) return;
+      const hasExternalChange = mutations.some((mutation) =>
+        [...mutation.addedNodes].some(
+          (node) =>
+            node.nodeType === Node.ELEMENT_NODE &&
+            !node.hasAttribute?.("data-lai-bilingual") &&
+            !node.closest?.("#lai-web-translator-root")
+        )
+      );
+      if (!hasExternalChange) return;
       clearTimeout(pageMutationTimer);
       pageMutationTimer = setTimeout(() => {
         if (pageTranslationActive && session === pageSessionVersion) {
@@ -838,25 +856,46 @@
   }
 
   function enqueueBlockForTranslation(block, session) {
-    if (!block || !block.isConnected) return;
-    if (block.querySelector(":scope > [data-lai-bilingual]") || block.nextElementSibling?.hasAttribute?.("data-lai-bilingual")) return;
-    if (block.closest?.("button, [role='button'], input, textarea, select")) return;
-    if (block.querySelector?.("input, textarea, select, button, [role='button']")) return;
+    if (!block || !block.isConnected) return false;
+    if (block.hasAttribute("data-lai-queued")) return false;
+    if (block.querySelector(":scope > [data-lai-bilingual]") || block.nextElementSibling?.hasAttribute?.("data-lai-bilingual")) return false;
+    if (block.closest?.("button, [role='button'], input, textarea, select")) return false;
+    if (block.querySelector?.("input, textarea, select, button, [role='button']")) return false;
     const sourceText = WebTranslateLib.readCleanElementText(block);
-    if (!WebTranslateLib.shouldTranslateText(sourceText, webSettings.target)) return;
+    if (!WebTranslateLib.shouldTranslateText(sourceText, webSettings.target)) return false;
 
-    const badge = document.createElement("font");
-    badge.className = "lai-bilingual-translation lai-bilingual-loading";
-    badge.setAttribute("data-lai-bilingual", "1");
-    badge.setAttribute("translate", "no");
-    badge.textContent = uiText("正在翻译…", "Translating…");
-
-    block.appendChild(badge);
-
+    block.setAttribute("data-lai-queued", "1");
     pageQueuedCount++;
-    pageQueue.push({ block, badge, sourceText, session });
-    updatePageStatusPill();
-    pumpPageQueue(session);
+    pageQueue.push({ block, sourceText, session });
+    return true;
+  }
+
+  function takeNextPageTask() {
+    for (let i = pageQueue.length - 1; i >= 0; i--) {
+      const task = pageQueue[i];
+      if (!task.block || !task.block.isConnected || task.block.querySelector(":scope > [data-lai-bilingual]")) {
+        pageQueue.splice(i, 1);
+        pageQueuedCount = Math.max(pageTranslatedCount, pageQueuedCount - 1);
+      }
+    }
+    if (pageQueue.length === 0) return null;
+
+    let bestIndex = 0;
+    const viewportHeight = window.innerHeight || 900;
+    let bestPriority = WebTranslateLib.getBlockTranslationPriority(pageQueue[0].block, viewportHeight);
+
+    for (let i = 1; i < pageQueue.length; i++) {
+      const priority = WebTranslateLib.getBlockTranslationPriority(pageQueue[i].block, viewportHeight);
+      if (
+        priority.tier < bestPriority.tier ||
+        (priority.tier === bestPriority.tier && priority.distance < bestPriority.distance)
+      ) {
+        bestIndex = i;
+        bestPriority = priority;
+      }
+    }
+
+    return pageQueue.splice(bestIndex, 1)[0];
   }
 
   function pumpPageQueue(session) {
@@ -866,7 +905,8 @@
       activePageWorkers < MAX_CONCURRENT_PAGE_REQUESTS &&
       pageQueue.length > 0
     ) {
-      const task = pageQueue.shift();
+      const task = takeNextPageTask();
+      if (!task) break;
       activePageWorkers++;
       translateBlockTask(task).finally(() => {
         activePageWorkers = Math.max(0, activePageWorkers - 1);
@@ -878,17 +918,29 @@
     }
   }
 
+  function createBilingualBadge(text, extraClass = "") {
+    const badge = document.createElement("font");
+    badge.className = extraClass ? `lai-bilingual-translation ${extraClass}` : "lai-bilingual-translation";
+    badge.setAttribute("data-lai-bilingual", "1");
+    badge.setAttribute("translate", "no");
+    badge.textContent = text;
+    return badge;
+  }
+
   async function translateBlockTask(task) {
-    const { badge, sourceText, session } = task;
-    if (!pageTranslationActive || session !== pageSessionVersion || !badge.isConnected) return;
+    const { block, sourceText, session } = task;
+    if (!pageTranslationActive || session !== pageSessionVersion || !block?.isConnected) return;
+    if (block.querySelector(":scope > [data-lai-bilingual]")) return;
 
     const cacheKey = JSON.stringify([webSettings.serviceUrl, webSettings.source, webSettings.target, sourceText]);
     if (webPageCache.has(cacheKey)) {
-      badge.className = "lai-bilingual-translation";
-      badge.textContent = webPageCache.get(cacheKey);
+      block.appendChild(createBilingualBadge(webPageCache.get(cacheKey)));
       pageTranslatedCount++;
       return;
     }
+
+    const badge = createBilingualBadge(uiText("正在翻译…", "Translating…"), "lai-bilingual-loading");
+    block.appendChild(badge);
 
     const requestId = `webpage-${webNamespace}-${++nextWebRequestId}`;
     activePageRequestIds.add(requestId);
@@ -938,6 +990,7 @@
 
     document.querySelectorAll("[data-lai-bilingual]").forEach((node) => node.remove());
     document.querySelectorAll("[data-lai-observed]").forEach((node) => node.removeAttribute("data-lai-observed"));
+    document.querySelectorAll("[data-lai-queued]").forEach((node) => node.removeAttribute("data-lai-queued"));
 
     if (pageStatusPill) {
       pageStatusPill.hidden = true;
