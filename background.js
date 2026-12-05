@@ -234,8 +234,8 @@ async function translateFragment(text, source, target, signal) {
 }
 
 async function translateWebText(text, source, target, signal) {
-  const cleanText = String(text || "").trim().slice(0, 2500);
-  if (!cleanText) throw new Error("待翻译文本为空");
+  const chunks = WebTranslateLib.splitLongTextForTranslation(text, 1200, 12000);
+  if (chunks.length === 0) throw new Error("待翻译文本为空");
   const settings = await chrome.storage.sync.get(DEFAULTS);
   const sourceLanguage = source || settings.source;
   const targetLanguage = target || settings.target;
@@ -243,30 +243,45 @@ async function translateWebText(text, source, target, signal) {
   const sourceHint = sourceLanguage === "auto" ? "" : `原文是${names[sourceLanguage] || sourceLanguage}。`;
   const targetName = names[targetLanguage] || targetLanguage;
   const timeoutMs = Math.max(Number(settings.timeoutMs) || 12000, 24000);
-  const maxTokens = Math.min(1024, Math.max(128, Math.ceil(cleanText.length * 1.8)));
   const model = await discoverModel(settings.serviceUrl, signal, timeoutMs);
   const endpoint = serviceEndpoint(settings.serviceUrl, "/v1/chat/completions");
-  const request = (minimal = false) => fetchWithTimeout(endpoint, timeoutMs, {
-    model,
-    stream: false,
-    temperature: minimal ? 0 : 0.1,
-    max_tokens: maxTokens,
-    messages: [
-      {
-        role: "system",
-        content: minimal
-          ? `只把用户文本翻译成${targetName}，只输出译文。`
-          : `你是专业网页与文档翻译器。${sourceHint}将用户给出的文本自然、准确、流畅地翻译成${targetName}。保持原文的段落语气与专有名词准确性，不添加解释或多余前后缀，只输出译文。`
-      },
-      { role: "user", content: cleanText }
-    ]
-  }, cleanOpenAiResponse, signal);
-  try {
-    return await request();
-  } catch (error) {
-    if (error.code !== "PROMPT_ECHO") throw error;
-    return request(true);
+
+  const translateChunk = async (chunk) => {
+    const maxTokens = Math.min(1536, Math.max(128, Math.ceil(chunk.length * 1.8)));
+    const request = (minimal = false) => fetchWithTimeout(endpoint, timeoutMs, {
+      model,
+      stream: false,
+      temperature: minimal ? 0 : 0.1,
+      max_tokens: maxTokens,
+      messages: [
+        {
+          role: "system",
+          content: minimal
+            ? `只把用户文本翻译成${targetName}，只输出译文。`
+            : `你是专业网页与文档翻译器。${sourceHint}将用户给出的文本自然、准确、流畅地翻译成${targetName}。保持原文的段落语气与专有名词准确性，不添加解释或多余前后缀，只输出译文。`
+        },
+        { role: "user", content: chunk }
+      ]
+    }, cleanOpenAiResponse, signal);
+    try {
+      return await request();
+    } catch (error) {
+      if (error.code !== "PROMPT_ECHO") throw error;
+      return request(true);
+    }
+  };
+
+  const translatedChunks = [];
+  for (const chunk of chunks) {
+    if (signal?.aborted) {
+      const abortErr = new Error("已取消翻译");
+      abortErr.name = "AbortError";
+      throw abortErr;
+    }
+    translatedChunks.push(await translateChunk(chunk));
   }
+  const joiner = targetLanguage === "zh" || targetLanguage === "ja" ? "" : " ";
+  return translatedChunks.join(joiner).trim();
 }
 
 async function lookupWord(message, signal) {

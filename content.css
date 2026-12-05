@@ -389,9 +389,40 @@ font.lai-bilingual-translation {
   word-break: break-word;
 }
 
+font.lai-bilingual-translation .lai-formula-tag {
+  display: inline-block;
+  margin: 0 3px;
+  padding: 0 6px;
+  border: 1px solid rgba(229, 9, 20, 0.35);
+  border-radius: 4px;
+  background: rgba(229, 9, 20, 0.08);
+  color: #c81e25;
+  font-size: 0.84em;
+  font-weight: 600;
+  line-height: 1.4;
+  vertical-align: 0.04em;
+}
+
+font.lai-bilingual-translation .lai-formula-tag.lai-image-tag {
+  border-color: rgba(59, 130, 246, 0.38);
+  background: rgba(59, 130, 246, 0.09);
+  color: #1d4ed8;
+}
+
+@keyframes lai-bilingual-pulse {
+  0%, 100% { opacity: 0.92; }
+  50% { opacity: 0.52; }
+}
+
 font.lai-bilingual-translation.lai-bilingual-loading {
-  opacity: 0.6;
-  font-size: 0.88em;
+  padding: 4px 10px;
+  border-radius: 0 6px 6px 0;
+  background: rgba(229, 9, 20, 0.07);
+  color: #b81d24;
+  opacity: 0.92;
+  font-size: 0.9em;
+  font-weight: 500;
+  animation: lai-bilingual-pulse 1.4s ease-in-out infinite;
 }
 
 font.lai-bilingual-translation.lai-bilingual-error {

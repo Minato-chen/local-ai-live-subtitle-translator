@@ -918,12 +918,46 @@
     }
   }
 
+  const INLINE_PLACEHOLDER_RE = /[\[【（(]\s*(?:(公式|formula|equation|数式|수식|formule|formel|fórmula)|(图片|图像|图|image|img|画像|이미지|bild|imagen))\s*[\]】）)]/gi;
+
+  function renderBilingualText(badge, text) {
+    const value = String(text || "");
+    INLINE_PLACEHOLDER_RE.lastIndex = 0;
+    if (!INLINE_PLACEHOLDER_RE.test(value)) {
+      badge.textContent = value;
+      return;
+    }
+    INLINE_PLACEHOLDER_RE.lastIndex = 0;
+    const fragment = document.createDocumentFragment();
+    let lastIndex = 0;
+    let match;
+    while ((match = INLINE_PLACEHOLDER_RE.exec(value)) !== null) {
+      if (match.index > lastIndex) {
+        fragment.appendChild(document.createTextNode(value.slice(lastIndex, match.index)));
+      }
+      const isFormula = Boolean(match[1]);
+      const tag = document.createElement("span");
+      tag.className = isFormula ? "lai-formula-tag" : "lai-formula-tag lai-image-tag";
+      tag.textContent = isFormula ? uiText("公式", "Formula") : uiText("见原文图", "See image");
+      fragment.appendChild(tag);
+      lastIndex = match.index + match[0].length;
+    }
+    if (lastIndex < value.length) {
+      fragment.appendChild(document.createTextNode(value.slice(lastIndex)));
+    }
+    badge.replaceChildren(fragment);
+  }
+
   function createBilingualBadge(text, extraClass = "") {
     const badge = document.createElement("font");
     badge.className = extraClass ? `lai-bilingual-translation ${extraClass}` : "lai-bilingual-translation";
     badge.setAttribute("data-lai-bilingual", "1");
     badge.setAttribute("translate", "no");
-    badge.textContent = text;
+    if (extraClass) {
+      badge.textContent = text;
+    } else {
+      renderBilingualText(badge, text);
+    }
     return badge;
   }
 
@@ -957,7 +991,7 @@
       webPageCache.set(cacheKey, response.translatedText);
       if (webPageCache.size > 600) webPageCache.delete(webPageCache.keys().next().value);
       badge.className = "lai-bilingual-translation";
-      badge.textContent = response.translatedText;
+      renderBilingualText(badge, response.translatedText);
       pageTranslatedCount++;
     } catch (error) {
       if (!pageTranslationActive || session !== pageSessionVersion || !badge.isConnected) return;
